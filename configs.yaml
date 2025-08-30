@@ -1,0 +1,336 @@
+defaults:
+  use_wandb: True
+  resume_wandb: False
+  logdir: null
+  traindir: null
+  evaldir: null
+  offline_traindir: ''
+  offline_evaldir: ''
+  seed: 0
+  deterministic_run: False
+  steps: 1e6
+  parallel: False
+  eval_every: 1e4
+  eval_episode_num: 10
+  log_every: 1e4
+  reset_every: 0
+  device: 'cuda:0'
+  compile: True
+  precision: 32
+  debug: False
+  video_pred_log: True
+  load_ckpt: True
+
+  # Environment
+  task: 'dmc_walker_walk'
+  size: [64, 64]
+  envs: 1
+  action_repeat: 2
+  time_limit: 1000
+  grayscale: False
+  prefill: 2500
+  reward_EMA: True
+
+  # Model
+  dyn_hidden: 512
+  dyn_deter: 512
+  dyn_stoch: 32
+  dyn_discrete: 32
+  dyn_rec_depth: 1
+  dyn_mean_act: 'none'
+  dyn_std_act: 'sigmoid2'
+  dyn_min_std: 0.1
+  grad_heads: ['decoder', 'reward', 'cont']
+  units: 512
+  act: 'SiLU'
+  norm: True
+  encoder:
+    {mlp_keys: '$^', cnn_keys: 'image', act: 'SiLU', norm: True, cnn_depth: 32, kernel_size: 4, minres: 4, mlp_layers: 5, mlp_units: 1024, symlog_inputs: True}
+  decoder:
+    {mlp_keys: '$^', cnn_keys: 'image', act: 'SiLU', norm: True, cnn_depth: 32, kernel_size: 4, minres: 4, mlp_layers: 5, mlp_units: 1024, cnn_sigmoid: False, image_dist: mse, vector_dist: symlog_mse, outscale: 1.0}
+  actor:
+    {layers: 2, dist: 'normal', entropy: 3e-4, unimix_ratio: 0.01, std: 'learned', min_std: 0.1, max_std: 1.0, temp: 0.1, lr: 3e-5, eps: 1e-5, grad_clip: 100.0, outscale: 1.0}
+  critic:
+    {layers: 2, dist: 'symlog_disc', slow_target: True, slow_target_update: 1, slow_target_fraction: 0.02, lr: 3e-5, eps: 1e-5, grad_clip: 100.0, outscale: 0.0}
+  reward_head:
+    {layers: 2, dist: 'symlog_disc', loss_scale: 1.0, outscale: 0.0}
+  cont_head:
+    {layers: 2, loss_scale: 1.0, outscale: 1.0}
+  dyn_scale: 0.5
+  rep_scale: 0.1
+  kl_free: 1.0
+  weight_decay: 0.0
+  unimix_ratio: 0.01
+  initial: 'learned'
+
+  # Training
+  batch_size: 16
+  batch_length: 64
+  train_ratio: 512
+  pretrain: 100
+  model_lr: 1e-4
+  opt_eps: 1e-8
+  grad_clip: 1000
+  dataset_size: 1000000
+  opt: 'adam'
+
+  # Behavior.
+  discount: 0.997
+  discount_lambda: 0.95
+  imag_horizon: 15
+  imag_gradient: 'dynamics'
+  imag_gradient_mix: 0.0
+  eval_state_mean: False
+
+  # Exploration
+  expl_behavior: 'correction'
+  expl_rate: 0.5
+  expl_coef: 1.0
+  expl_until: 0
+  # plan2explore + ombrl
+  expl_extr_scale: 0.0
+  expl_intr_scale: 2.0 # alpha * lambda in ombrl
+  disag_target: 'stoch'
+  disag_log: True
+  disag_models: 5
+  disag_offset: 1
+  disag_layers: 2
+  disag_units: 512
+  disag_action_cond: False
+  # correction
+  correction_use_kl: True
+  correct_pred_method: "topk"
+  correction_method: "expectation"
+  angelic_threshold: 0.0
+  correct_pred_threshold: 64
+  exp_value_num_samples: 1000
+  correction_lr: 1e-3
+  correction_optim_action_steps: 200
+  correction_optim_action_lr: 0.01
+
+dmc_proprio:
+  steps: 5e5
+  action_repeat: 2
+  envs: 4
+  train_ratio: 512
+  video_pred_log: false
+  encoder: {mlp_keys: '.*', cnn_keys: '$^'}
+  decoder: {mlp_keys: '.*', cnn_keys: '$^'}
+
+dmc_vision:
+  steps: 1e6
+  action_repeat: 2
+  envs: 12
+  train_ratio: 256
+  video_pred_log: true
+  encoder: {mlp_keys: '$^', cnn_keys: 'image'}
+  decoder: {mlp_keys: '$^', cnn_keys: 'image'}
+
+crafter:
+  task: crafter_reward
+  step: 1e6
+  action_repeat: 1
+  envs: 1
+  train_ratio: 512
+  video_pred_log: true
+  dyn_hidden: 1024
+  dyn_deter: 4096
+  units: 1024
+  encoder: {mlp_keys: '$^', cnn_keys: 'image', cnn_depth: 96, mlp_layers: 5, mlp_units: 1024}
+  decoder: {mlp_keys: '$^', cnn_keys: 'image', cnn_depth: 96, mlp_layers: 5, mlp_units: 1024}
+  actor: {layers: 5, dist: 'onehot', std: 'none'}
+  value: {layers: 5}
+  reward_head: {layers: 5}
+  cont_head: {layers: 5}
+  imag_gradient: 'reinforce'
+
+atari100k:
+  steps: 4e5
+  envs: 1
+  action_repeat: 4
+  train_ratio: 128
+  video_pred_log: true
+  actor: {dist: 'onehot', std: 'none'}
+  imag_gradient: 'reinforce'
+  stickey: False
+  lives: unused
+  noops: 30
+  resize: opencv
+  actions: needed
+  time_limit: 108000
+  task: atari100k_Pong
+
+minecraft:
+  task: minecraft_diamond
+  step: 1e8
+  parallel: True
+  envs: 16
+  # no eval
+  eval_episode_num: 0
+  eval_every: 1e4
+  action_repeat: 1
+  train_ratio: 16
+  video_pred_log: true
+  dyn_hidden: 1024
+  dyn_deter: 4096
+  units: 1024
+  encoder: {mlp_keys: 'inventory|inventory_max|equipped|health|hunger|breath|obs_reward', cnn_keys: 'image', cnn_depth: 96, mlp_layers: 5, mlp_units: 1024}
+  decoder: {mlp_keys: 'inventory|inventory_max|equipped|health|hunger|breath', cnn_keys: 'image', cnn_depth: 96, mlp_layers: 5, mlp_units: 1024}
+  actor: {layers: 5, dist: 'onehot', std: 'none'}
+  value: {layers: 5}
+  reward_head: {layers: 5}
+  cont_head: {layers: 5}
+  imag_gradient: 'reinforce'
+  break_speed: 100.0
+  time_limit: 36000
+
+memorymaze:
+  steps: 1e8
+  action_repeat: 2
+  actor: {dist: 'onehot', std: 'none'}
+  imag_gradient: 'reinforce'
+  task: 'memorymaze_9x9'
+
+minigrid:
+  steps: 2e4
+  envs: 1
+  action_repeat: 1
+  eval_episode_num: 10
+  eval_every: 1000
+  log_every: 500
+  actor: {dist: "onehot", std: "none" }
+  imag_gradient: "reinforce"
+  actions: needed
+  task: "minigrid_empty8x8"
+  time_limit: 1024
+
+gym_vision_discrete:
+  steps: 2e4
+  eval_every: 100
+  log_every: 100
+  envs: 1
+  action_repeat: 1
+  actor: {dist: 'onehot', std: 'none'}
+  imag_gradient: 'reinforce'
+  task: "gym_vision_discrete_CartPole"
+  video_pred_log: true
+  encoder: {mlp_keys: '$^', cnn_keys: 'image'}
+  decoder: {mlp_keys: '$^', cnn_keys: 'image'}
+
+gym_proprio_discrete:
+  steps: 1e5
+  envs: 1
+  action_repeat: 1
+  actor: {dist: 'onehot', std: 'none'}
+  imag_gradient: 'reinforce'
+  task: "CartPole"
+  video_pred_log: false
+  encoder: {mlp_keys: '.*', cnn_keys: '$^'}
+  decoder: {mlp_keys: '.*', cnn_keys: '$^'}
+
+gym_proprio_continuous:
+  steps: 1e5
+  envs: 1
+  action_repeat: 1
+  imag_gradient: 'reinforce'
+  task: "MountainCarContinuous"
+  actor:
+      {layers: 2, dist: 'normal', entropy: 3e-4, unimix_ratio: 0.01, std: 'learned', min_std: 0.1, max_std: 1.0, temp: 0.1, lr: 3e-5, eps: 1e-5, grad_clip: 100.0, outscale: 1.0}
+  video_pred_log: true
+  encoder: {mlp_keys: '.*', cnn_keys: '$^'}
+  decoder: {mlp_keys: '.*', cnn_keys: '$^'}
+
+
+gym_vision_continuous:
+  steps: 1e5
+  envs: 1
+  action_repeat: 1
+  imag_gradient: 'reinforce'
+  task: "MountainCarContinuous"
+  actor:
+      {layers: 2, dist: 'normal', entropy: 3e-4, unimix_ratio: 0.01, std: 'learned', min_std: 0.1, max_std: 1.0, temp: 0.1, lr: 3e-5, eps: 1e-5, grad_clip: 100.0, outscale: 1.0}
+  video_pred_log: true
+  encoder: {mlp_keys: '$^', cnn_keys: 'image'}
+  decoder: {mlp_keys: '$^', cnn_keys: 'image'}
+
+
+1m:
+  dyn_deter: 512
+  dyn_hidden: 64
+  dyn_discrete: 4
+  units: 64
+  encoder:
+    {cnn_depth: 4, mlp_units: 64}
+  decoder:
+    {cnn_depth: 4, mlp_units: 64}
+
+12m:
+  dyn_deter: 2048
+  dyn_hidden: 256
+  dyn_discrete: 16
+  units: 256
+  encoder:
+    {cnn_depth: 16, mlp_units: 256}
+  decoder:
+    {cnn_depth: 16, mlp_units: 256}
+
+25m:
+  dyn_deter: 3072
+  dyn_hidden: 384
+  dyn_discrete: 24
+  units: 384
+  encoder:
+    {cnn_depth: 24, mlp_units: 384}
+  decoder:
+    {cnn_depth: 24, mlp_units: 384}
+
+50m:
+  dyn_deter: 4096
+  dyn_hidden: 512
+  dyn_discrete: 32
+  units: 512
+  encoder:
+    {cnn_depth: 32, mlp_units: 512}
+  decoder:
+    {cnn_depth: 32, mlp_units: 512}
+
+100m:
+  dyn_deter: 6144
+  dyn_hidden: 768
+  dyn_discrete: 48
+  units: 768
+  encoder:
+    {cnn_depth: 48, mlp_units: 768}
+  decoder:
+    {cnn_depth: 48, mlp_units: 768}
+
+200m:
+  dyn_deter: 8192
+  dyn_hidden: 1024
+  dyn_discrete: 64
+  units: 1024
+  encoder:
+    {cnn_depth: 64, mlp_units: 1024}
+  decoder:
+    {cnn_depth: 64, mlp_units: 1024}
+
+400m:
+  dyn_deter: 12288
+  dyn_hidden: 1536
+  dyn_discrete: 96
+  units: 1536
+  encoder:
+    {cnn_depth: 96, mlp_units: 1536}
+  decoder:
+    {cnn_depth: 96, mlp_units: 1536}
+
+debug:
+  debug: True
+  pretrain: 1
+  prefill: 1
+  batch_size: 10
+  batch_length: 20
+  use_wandb: False
+
+no_entropy:
+  actor: {entropy: 0.0}

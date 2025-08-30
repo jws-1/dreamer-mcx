@@ -1,0 +1,1389 @@
+from typing import Any, Iterable, SupportsFloat, TypeVar, Tuple
+
+import cv2  # type: ignore
+import gymnasium as gym
+from gymnasium import spaces
+from gymnasium.core import ActType, ObsType
+
+import numpy as np
+import hashlib
+import math
+from abc import abstractmethod
+
+import pygame
+import pygame.freetype
+from minigrid.core.constants import COLOR_NAMES, DIR_TO_VEC, TILE_PIXELS  # type: ignore
+from minigrid.minigrid_env import MiniGridEnv  # type: ignore
+from minigrid.core.mission import MissionSpace  # type: ignore
+from minigrid.core.grid import Grid  # type: ignore
+from minigrid.core.world_object import Floor, Goal, Door, Key, Wall, Ball, Lava, Box  # type: ignore # type: ignore
+from minigrid.core.actions import Actions  # type: ignore
+
+from .customize_minigrid.custom_env import CustomEnv
+from .wrappers import MiniGridFullObsWrapper  # type: ignore
+import os
+
+from minigrid.core.constants import (
+    COLOR_TO_IDX,
+    COLORS,
+    IDX_TO_COLOR,
+)  # type: ignore
+from minigrid.utils.rendering import (
+    fill_coords,
+    point_in_circle,
+    point_in_line,
+    point_in_rect,
+)  # type: ignore
+
+Point = Tuple[int, int]
+
+T = TypeVar("T")
+LEFT = 0
+RIGHT = 0
+
+# Map of object type to integers
+OBJECT_TO_IDX = {
+    "unseen": 0,
+    "empty": 1,
+    "wall": 2,
+    "floor": 3,
+    "door": 4,
+    "key": 5,
+    "ball": 6,
+    "box": 7,
+    "goal": 8,
+    "lava": 9,
+    "agent": 10,
+    "teleporter": 11,
+}
+
+IDX_TO_OBJECT = dict(zip(OBJECT_TO_IDX.values(), OBJECT_TO_IDX.keys()))
+
+
+class WorldObj:
+    """
+    Base class for grid world objects
+    """
+
+    def __init__(self, type: str, color: str):
+        assert type in OBJECT_TO_IDX, type
+        assert color in COLOR_TO_IDX, color
+        self.type = type
+        self.color = color
+        self.contains = None
+
+        # Initial position of the object
+        self.init_pos: Point | None = None
+
+        # Current position of the object
+        self.cur_pos: Point | None = None
+
+    def can_overlap(self) -> bool:
+        """Can the agent overlap with this?"""
+        return False
+
+    def can_pickup(self) -> bool:
+        """Can the agent pick this up?"""
+        return False
+
+    def can_contain(self) -> bool:
+        """Can this contain another object?"""
+        return False
+
+    def see_behind(self) -> bool:
+        """Can the agent see behind this object?"""
+        return True
+
+    def toggle(self, env: MiniGridEnv, pos: tuple[int, int]) -> bool:
+        """Method to trigger/toggle an action this object performs"""
+        return False
+
+    def encode(self) -> tuple[int, int, int]:
+        """Encode the a description of this object as a 3-tuple of integers"""
+        return (OBJECT_TO_IDX[self.type], COLOR_TO_IDX[self.color], 0)
+
+    def render(self, r: np.ndarray) -> np.ndarray:
+        """Draw this object with the given renderer"""
+        raise NotImplementedError
+
+
+class Teleporter(WorldObj):
+    """Object that teleports the agent to a set of locations with a given
+    probability.
+    """
+
+    def __init__(
+        self,
+        active: bool = True,
+        active_colour: str = "blue",
+        inactive_colour: str = "grey",
+    ):
+        self.is_active = active
+        self.active_colour = active_colour
+        self.inactive_colour = inactive_colour
+        colour = active_colour if active else inactive_colour
+        super().__init__("teleporter", colour)
+
+    def encode(self):
+        """Encode the a description of this object as a 3-tuple of integers"""
+
+        # State, 0: active, 1: inactive
+        if self.is_active:
+            state = 0
+        else:
+            state = 1
+
+        return (OBJECT_TO_IDX[self.type], COLOR_TO_IDX[self.color], state)
+
+    def render(self, img: np.ndarray):
+        active_colour = COLORS[self.active_colour]
+        inactive_colour = COLORS[self.inactive_colour]
+        if self.is_active:
+            # Draw outer ring of the teleporter
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.48), active_colour)
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.40), (0, 0, 0))
+
+            # Draw inner glowing circle
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.20), active_colour)
+
+            # Add concentric circles for effect
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.16), (0, 0, 0))
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.12), active_colour)
+        else:
+            # Inactive teleporter (blue)
+            fill_coords(
+                img,
+                point_in_circle(cx=0.5, cy=0.5, r=0.48),
+                0.5 * np.array(inactive_colour),
+            )
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.40), (0, 0, 0))
+
+            # Draw inner circle
+            fill_coords(
+                img,
+                point_in_circle(cx=0.5, cy=0.5, r=0.20),
+                0.5 * np.array(inactive_colour),
+            )
+
+            # Add concentric circles for effect
+            fill_coords(img, point_in_circle(cx=0.5, cy=0.5, r=0.16), (0, 0, 0))
+            fill_coords(
+                img,
+                point_in_circle(cx=0.5, cy=0.5, r=0.12),
+                0.5 * np.array(inactive_colour),
+            )
+
+
+class TeleportBaseEnv(gym.Env):
+    """
+    2D grid world game environment
+    """
+
+    metadata = {
+        "render_modes": ["human", "rgb_array"],
+        "render_fps": 10,
+    }
+
+    def __init__(
+        self,
+        mission_space: MissionSpace,
+        grid_size: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        max_steps: int = 100,
+        see_through_walls: bool = False,
+        agent_view_size: int = 7,
+        render_mode: str | None = None,
+        screen_size: int | None = 640,
+        highlight: bool = False,
+        tile_size: int = TILE_PIXELS,
+        agent_pov: bool = False,
+    ):
+        # Initialize mission
+        self.mission = mission_space.sample()
+
+        # Can't set both grid_size and width/height
+        if grid_size:
+            assert width is None and height is None
+            width = grid_size
+            height = grid_size
+        assert width is not None and height is not None
+
+        # Action enumeration for this environment
+        self.actions = Actions
+
+        # Actions are discrete integer values
+        self.action_space = spaces.Discrete(len(self.actions))
+
+        # Number of cells (width and height) in the agent view
+        assert agent_view_size % 2 == 1
+        assert agent_view_size >= 3
+        self.agent_view_size = agent_view_size
+
+        # Observations are dictionaries containing an
+        # encoding of the grid and a textual 'mission' string
+        image_observation_space = spaces.Box(
+            low=0,
+            high=255,
+            shape=(self.agent_view_size, self.agent_view_size, 3),
+            dtype="uint8",
+        )
+        self.observation_space = spaces.Dict(
+            {
+                "image": image_observation_space,
+                "direction": spaces.Discrete(4),
+                "mission": mission_space,
+            }
+        )
+
+        # Range of possible rewards
+        self.reward_range = (0, 1)
+
+        self.screen_size = screen_size
+        self.render_size = None
+        self.window = None
+        self.clock = None
+
+        # Environment configuration
+        self.width = width
+        self.height = height
+
+        assert isinstance(
+            max_steps, int
+        ), f"The argument max_steps must be an integer, got: {type(max_steps)}"
+        self.max_steps = max_steps
+
+        self.see_through_walls = see_through_walls
+
+        # Current position and direction of the agent
+        self.agent_pos: np.ndarray | tuple[int, int] = None
+        self.agent_dir: int = None
+
+        # Current grid and mission and carrying
+        self.grid = Grid(width, height)
+        self.carrying = None
+
+        # Rendering attributes
+        self.render_mode = render_mode
+        self.highlight = highlight
+        self.tile_size = tile_size
+        self.agent_pov = agent_pov
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[ObsType, dict[str, Any]]:
+        super().reset(seed=seed)
+
+        # Reinitialize episode-specific variables
+        self.agent_pos = (-1, -1)
+        self.agent_dir = -1
+
+        # Generate a new random grid at the start of each episode
+        self._gen_grid(self.width, self.height)
+
+        # These fields should be defined by _gen_grid
+        assert (
+            self.agent_pos >= (0, 0)
+            if isinstance(self.agent_pos, tuple)
+            else all(self.agent_pos >= 0) and self.agent_dir >= 0
+        )
+
+        # Check that the agent doesn't overlap with an object
+        start_cell = self.grid.get(*self.agent_pos)
+        assert start_cell is None or start_cell.can_overlap()
+
+        # Item picked up, being carried, initially nothing
+        self.carrying = None
+
+        # Step count since episode start
+        self.step_count = 0
+
+        if self.render_mode == "human":
+            self.render()
+
+        # Return first observation
+        obs = self.gen_obs()
+
+        return obs, {}
+
+    def hash(self, size=16):
+        """Compute a hash that uniquely identifies the current state of the environment.
+        :param size: Size of the hashing
+        """
+        sample_hash = hashlib.sha256()
+
+        to_encode = [self.grid.encode().tolist(), self.agent_pos, self.agent_dir]
+        for item in to_encode:
+            sample_hash.update(str(item).encode("utf8"))
+
+        return sample_hash.hexdigest()[:size]
+
+    @property
+    def steps_remaining(self):
+        return self.max_steps - self.step_count
+
+    def __str__(self):
+        """
+        Produce a pretty string of the environment's grid along with the agent.
+        A grid cell is represented by 2-character string, the first one for
+        the object and the second one for the color.
+        """
+
+        # Map of object types to short string
+        OBJECT_TO_STR = {
+            "wall": "W",
+            "floor": "F",
+            "door": "D",
+            "key": "K",
+            "ball": "A",
+            "box": "B",
+            "goal": "G",
+            "lava": "V",
+            "teleporter": "T",
+        }
+
+        # Map agent's direction to short string
+        AGENT_DIR_TO_STR = {0: ">", 1: "V", 2: "<", 3: "^"}
+
+        output = ""
+
+        for j in range(self.grid.height):
+            for i in range(self.grid.width):
+                if i == self.agent_pos[0] and j == self.agent_pos[1]:
+                    output += 2 * AGENT_DIR_TO_STR[self.agent_dir]
+                    continue
+
+                tile = self.grid.get(i, j)
+
+                if tile is None:
+                    output += "  "
+                    continue
+
+                if tile.type == "door":
+                    if tile.is_open:
+                        output += "__"
+                    elif tile.is_locked:
+                        output += "L" + tile.color[0].upper()
+                    else:
+                        output += "D" + tile.color[0].upper()
+                    continue
+
+                output += OBJECT_TO_STR[tile.type] + tile.color[0].upper()
+
+            if j < self.grid.height - 1:
+                output += "\n"
+
+        return output
+
+    @abstractmethod
+    def _gen_grid(self, width, height):
+        pass
+
+    def _reward(self) -> float:
+        """
+        Compute the reward to be given upon success
+        """
+
+        return 1 - 0.9 * (self.step_count / self.max_steps)
+
+    def _rand_int(self, low: int, high: int) -> int:
+        """
+        Generate random integer in [low,high[
+        """
+
+        return self.np_random.integers(low, high)
+
+    def _rand_float(self, low: float, high: float) -> float:
+        """
+        Generate random float in [low,high[
+        """
+
+        return self.np_random.uniform(low, high)
+
+    def _rand_bool(self) -> bool:
+        """
+        Generate random boolean value
+        """
+
+        return self.np_random.integers(0, 2) == 0
+
+    def _rand_elem(self, iterable: Iterable[T]) -> T:
+        """
+        Pick a random element in a list
+        """
+
+        lst = list(iterable)
+        idx = self._rand_int(0, len(lst))
+        return lst[idx]
+
+    def _rand_subset(self, iterable: Iterable[T], num_elems: int) -> list[T]:
+        """
+        Sample a random subset of distinct elements of a list
+        """
+
+        lst = list(iterable)
+        assert num_elems <= len(lst)
+
+        out: list[T] = []
+
+        while len(out) < num_elems:
+            elem = self._rand_elem(lst)
+            lst.remove(elem)
+            out.append(elem)
+
+        return out
+
+    def _rand_color(self) -> str:
+        """
+        Generate a random color name (string)
+        """
+
+        return self._rand_elem(COLOR_NAMES)
+
+    def _rand_pos(
+        self, x_low: int, x_high: int, y_low: int, y_high: int
+    ) -> tuple[int, int]:
+        """
+        Generate a random (x,y) position tuple
+        """
+
+        return (
+            self.np_random.integers(x_low, x_high),
+            self.np_random.integers(y_low, y_high),
+        )
+
+    def place_obj(
+        self,
+        obj: WorldObj | None,
+        top: Point = None,
+        size: tuple[int, int] = None,
+        reject_fn=None,
+        max_tries=math.inf,
+    ):
+        """
+        Place an object at an empty position in the grid
+
+        :param top: top-left position of the rectangle where to place
+        :param size: size of the rectangle where to place
+        :param reject_fn: function to filter out potential positions
+        """
+
+        if top is None:
+            top = (0, 0)
+        else:
+            top = (max(top[0], 0), max(top[1], 0))
+
+        if size is None:
+            size = (self.grid.width, self.grid.height)
+
+        num_tries = 0
+
+        while True:
+            # This is to handle with rare cases where rejection sampling
+            # gets stuck in an infinite loop
+            if num_tries > max_tries:
+                raise RecursionError("rejection sampling failed in place_obj")
+
+            num_tries += 1
+
+            pos = (
+                self._rand_int(top[0], min(top[0] + size[0], self.grid.width)),
+                self._rand_int(top[1], min(top[1] + size[1], self.grid.height)),
+            )
+
+            # Don't place the object on top of another object
+            if self.grid.get(*pos) is not None:
+                continue
+
+            # Don't place the object where the agent is
+            if np.array_equal(pos, self.agent_pos):
+                continue
+
+            # Check if there is a filtering criterion
+            if reject_fn and reject_fn(self, pos):
+                continue
+
+            break
+
+        self.grid.set(pos[0], pos[1], obj)
+
+        if obj is not None:
+            obj.init_pos = pos
+            obj.cur_pos = pos
+
+        return pos
+
+    def put_obj(self, obj: WorldObj, i: int, j: int):
+        """
+        Put an object at a specific position in the grid
+        """
+
+        self.grid.set(i, j, obj)
+        obj.init_pos = (i, j)
+        obj.cur_pos = (i, j)
+
+    def place_agent(self, top=None, size=None, rand_dir=True, max_tries=math.inf):
+        """
+        Set the agent's starting point at an empty position in the grid
+        """
+
+        self.agent_pos = (-1, -1)
+        pos = self.place_obj(None, top, size, max_tries=max_tries)
+        self.agent_pos = pos
+
+        if rand_dir:
+            self.agent_dir = self._rand_int(0, 4)
+
+        return pos
+
+    @property
+    def dir_vec(self):
+        """
+        Get the direction vector for the agent, pointing in the direction
+        of forward movement.
+        """
+
+        assert (
+            self.agent_dir >= 0 and self.agent_dir < 4
+        ), f"Invalid agent_dir: {self.agent_dir} is not within range(0, 4)"
+        return DIR_TO_VEC[self.agent_dir]
+
+    @property
+    def right_vec(self):
+        """
+        Get the vector pointing to the right of the agent.
+        """
+
+        dx, dy = self.dir_vec
+        return np.array((-dy, dx))
+
+    @property
+    def front_pos(self):
+        """
+        Get the position of the cell that is right in front of the agent
+        """
+
+        return self.agent_pos + self.dir_vec
+
+    def get_view_coords(self, i, j):
+        """
+        Translate and rotate absolute grid coordinates (i, j) into the
+        agent's partially observable view (sub-grid). Note that the resulting
+        coordinates may be negative or outside of the agent's view size.
+        """
+
+        ax, ay = self.agent_pos
+        dx, dy = self.dir_vec
+        rx, ry = self.right_vec
+
+        # Compute the absolute coordinates of the top-left view corner
+        sz = self.agent_view_size
+        hs = self.agent_view_size // 2
+        tx = ax + (dx * (sz - 1)) - (rx * hs)
+        ty = ay + (dy * (sz - 1)) - (ry * hs)
+
+        lx = i - tx
+        ly = j - ty
+
+        # Project the coordinates of the object relative to the top-left
+        # corner onto the agent's own coordinate system
+        vx = rx * lx + ry * ly
+        vy = -(dx * lx + dy * ly)
+
+        return vx, vy
+
+    def get_view_exts(self, agent_view_size=None):
+        """
+        Get the extents of the square set of tiles visible to the agent
+        Note: the bottom extent indices are not included in the set
+        if agent_view_size is None, use self.agent_view_size
+        """
+
+        agent_view_size = agent_view_size or self.agent_view_size
+
+        # Facing right
+        if self.agent_dir == 0:
+            topX = self.agent_pos[0]
+            topY = self.agent_pos[1] - agent_view_size // 2
+        # Facing down
+        elif self.agent_dir == 1:
+            topX = self.agent_pos[0] - agent_view_size // 2
+            topY = self.agent_pos[1]
+        # Facing left
+        elif self.agent_dir == 2:
+            topX = self.agent_pos[0] - agent_view_size + 1
+            topY = self.agent_pos[1] - agent_view_size // 2
+        # Facing up
+        elif self.agent_dir == 3:
+            topX = self.agent_pos[0] - agent_view_size // 2
+            topY = self.agent_pos[1] - agent_view_size + 1
+        else:
+            assert False, "invalid agent direction"
+
+        botX = topX + agent_view_size
+        botY = topY + agent_view_size
+
+        return topX, topY, botX, botY
+
+    def relative_coords(self, x, y):
+        """
+        Check if a grid position belongs to the agent's field of view, and returns the corresponding coordinates
+        """
+
+        vx, vy = self.get_view_coords(x, y)
+
+        if vx < 0 or vy < 0 or vx >= self.agent_view_size or vy >= self.agent_view_size:
+            return None
+
+        return vx, vy
+
+    def in_view(self, x, y):
+        """
+        check if a grid position is visible to the agent
+        """
+
+        return self.relative_coords(x, y) is not None
+
+    def step(
+        self, action: ActType
+    ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        self.step_count += 1
+
+        global LEFT
+        global RIGHT
+        reward = 0
+        terminated = False
+        truncated = False
+
+        # Get the position in front of the agent
+        fwd_pos = self.front_pos
+
+        # Get the contents of the cell in front of the agent
+        fwd_cell = self.grid.get(*fwd_pos)
+
+        # Rotate left
+        if action == self.actions.left:
+            self.agent_dir -= 1
+            if self.agent_dir < 0:
+                self.agent_dir += 4
+
+        # Rotate right
+        elif action == self.actions.right:
+            self.agent_dir = (self.agent_dir + 1) % 4
+        # Move forward
+        elif action == self.actions.forward:
+            if fwd_cell is None or fwd_cell.can_overlap():
+                self.agent_pos = tuple(fwd_pos)
+            if fwd_cell is not None and fwd_cell.type == "goal":
+                terminated = True
+                reward = self._reward()
+            if fwd_cell is not None and fwd_cell.type == "lava":
+                terminated = True
+            if fwd_cell is not None and fwd_cell.type == "teleporter":
+                if fwd_cell.is_active:
+                    end_locations = fwd_cell.end_locations
+                    end_probs = fwd_cell.end_probabilities
+                    teleport_to = np.random.choice(len(end_locations), p=end_probs)
+                    self.agent_pos = end_locations[teleport_to]
+                else:
+                    self.agent_pos = tuple(fwd_pos)
+
+        # Pick up an object
+        elif action == self.actions.pickup:
+            if fwd_cell and fwd_cell.can_pickup():
+                if self.carrying is None:
+                    self.carrying = fwd_cell
+                    self.carrying.cur_pos = np.array([-1, -1])
+                    self.grid.set(fwd_pos[0], fwd_pos[1], None)
+
+        # Drop an object
+        elif action == self.actions.drop:
+            if not fwd_cell and self.carrying:
+                self.grid.set(fwd_pos[0], fwd_pos[1], self.carrying)
+                self.carrying.cur_pos = fwd_pos
+                self.carrying = None
+
+        # Toggle/activate an object
+        elif action == self.actions.toggle:
+            if fwd_cell:
+                fwd_cell.toggle(self, fwd_pos)
+
+        # Done action (not used by default)
+        elif action == self.actions.done:
+            pass
+
+        else:
+            raise ValueError(f"Unknown action: {action}")
+
+        if self.step_count >= self.max_steps:
+            truncated = True
+
+        if self.render_mode == "human":
+            self.render()
+
+        obs = self.gen_obs()
+
+        return obs, reward, terminated, truncated, {}
+
+    def gen_obs_grid(self, agent_view_size=None):
+        """
+        Generate the sub-grid observed by the agent.
+        This method also outputs a visibility mask telling us which grid
+        cells the agent can actually see.
+        if agent_view_size is None, self.agent_view_size is used
+        """
+
+        topX, topY, botX, botY = self.get_view_exts(agent_view_size)
+
+        agent_view_size = agent_view_size or self.agent_view_size
+
+        grid = self.grid.slice(topX, topY, agent_view_size, agent_view_size)
+
+        for i in range(self.agent_dir + 1):
+            grid = grid.rotate_left()
+
+        # Process occluders and visibility
+        # Note that this incurs some performance cost
+        if not self.see_through_walls:
+            vis_mask = grid.process_vis(
+                agent_pos=(agent_view_size // 2, agent_view_size - 1)
+            )
+        else:
+            vis_mask = np.ones(shape=(grid.width, grid.height), dtype=bool)
+
+        # Make it so the agent sees what it's carrying
+        # We do this by placing the carried object at the agent's position
+        # in the agent's partially observable view
+        agent_pos = grid.width // 2, grid.height - 1
+        if self.carrying:
+            grid.set(*agent_pos, self.carrying)
+        else:
+            grid.set(*agent_pos, None)
+
+        return grid, vis_mask
+
+    def gen_obs(self):
+        """
+        Generate the agent's view (partially observable, low-resolution encoding)
+        """
+
+        grid, vis_mask = self.gen_obs_grid()
+
+        # Encode the partially observable view into a numpy array
+        image = grid.encode(vis_mask)
+
+        # Observations are dictionaries containing:
+        # - an image (partially observable view of the environment)
+        # - the agent's direction/orientation (acting as a compass)
+        # - a textual mission string (instructions for the agent)
+        obs = {"image": image, "direction": self.agent_dir, "mission": self.mission}
+
+        return obs
+
+    def get_pov_render(self, tile_size):
+        """
+        Render an agent's POV observation for visualization
+        """
+        grid, vis_mask = self.gen_obs_grid()
+
+        # Render the whole grid
+        img = grid.render(
+            tile_size,
+            agent_pos=(self.agent_view_size // 2, self.agent_view_size - 1),
+            agent_dir=3,
+            highlight_mask=vis_mask,
+        )
+
+        return img
+
+    def get_full_render(self, highlight, tile_size):
+        """
+        Render a non-paratial observation for visualization
+        """
+        # Compute which cells are visible to the agent
+        _, vis_mask = self.gen_obs_grid()
+
+        # Compute the world coordinates of the bottom-left corner
+        # of the agent's view area
+        f_vec = self.dir_vec
+        r_vec = self.right_vec
+        top_left = (
+            self.agent_pos
+            + f_vec * (self.agent_view_size - 1)
+            - r_vec * (self.agent_view_size // 2)
+        )
+
+        # Mask of which cells to highlight
+        highlight_mask = np.zeros(shape=(self.width, self.height), dtype=bool)
+
+        # For each cell in the visibility mask
+        for vis_j in range(0, self.agent_view_size):
+            for vis_i in range(0, self.agent_view_size):
+                # If this cell is not visible, don't highlight it
+                if not vis_mask[vis_i, vis_j]:
+                    continue
+
+                # Compute the world coordinates of this cell
+                abs_i, abs_j = top_left - (f_vec * vis_j) + (r_vec * vis_i)
+
+                if abs_i < 0 or abs_i >= self.width:
+                    continue
+                if abs_j < 0 or abs_j >= self.height:
+                    continue
+
+                # Mark this cell to be highlighted
+                highlight_mask[abs_i, abs_j] = True
+
+        # Render the whole grid
+        img = self.grid.render(
+            tile_size,
+            self.agent_pos,
+            self.agent_dir,
+            highlight_mask=highlight_mask if highlight else None,
+        )
+
+        return img
+
+    def get_frame(
+        self,
+        highlight: bool = True,
+        tile_size: int = TILE_PIXELS,
+        agent_pov: bool = False,
+    ):
+        """Returns an RGB image corresponding to the whole environment or the agent's point of view.
+
+        Args:
+
+            highlight (bool): If true, the agent's field of view or point of view is highlighted with a lighter gray color.
+            tile_size (int): How many pixels will form a tile from the NxM grid.
+            agent_pov (bool): If true, the rendered frame will only contain the point of view of the agent.
+
+        Returns:
+
+            frame (np.ndarray): A frame of type numpy.ndarray with shape (x, y, 3) representing RGB values for the x-by-y pixel image.
+
+        """
+
+        if agent_pov:
+            return self.get_pov_render(tile_size)
+        else:
+            return self.get_full_render(highlight, tile_size)
+
+    def render(self):
+        img = self.get_frame(self.highlight, self.tile_size, self.agent_pov)
+
+        if self.render_mode == "human":
+            img = np.transpose(img, axes=(1, 0, 2))
+            if self.render_size is None:
+                self.render_size = img.shape[:2]
+            if self.window is None:
+                pygame.init()
+                pygame.display.init()
+                self.window = pygame.display.set_mode(
+                    (self.screen_size, self.screen_size)
+                )
+                pygame.display.set_caption("minigrid")
+            if self.clock is None:
+                self.clock = pygame.time.Clock()
+            surf = pygame.surfarray.make_surface(img)
+
+            # Create background with mission description
+            offset = surf.get_size()[0] * 0.1
+            # offset = 32 if self.agent_pov else 64
+            bg = pygame.Surface(
+                (int(surf.get_size()[0] + offset), int(surf.get_size()[1] + offset))
+            )
+            bg.convert()
+            bg.fill((255, 255, 255))
+            bg.blit(surf, (offset / 2, 0))
+
+            bg = pygame.transform.smoothscale(bg, (self.screen_size, self.screen_size))
+
+            font_size = 22
+            text = self.mission
+            font = pygame.freetype.SysFont(pygame.font.get_default_font(), font_size)
+            text_rect = font.get_rect(text, size=font_size)
+            text_rect.center = bg.get_rect().center
+            text_rect.y = bg.get_height() - font_size * 1.5
+            font.render_to(bg, text_rect, text, size=font_size)
+
+            self.window.blit(bg, (0, 0))
+            pygame.event.pump()
+            self.clock.tick(self.metadata["render_fps"])
+            pygame.display.flip()
+
+        elif self.render_mode == "rgb_array":
+            return img
+
+    def close(self):
+        if self.window:
+            pygame.quit()
+
+
+class Teleport5by5(TeleportBaseEnv):
+    def __init__(
+        self,
+        size=7,
+        agent_start_pos=(1, 5),
+        agent_start_dir=0,
+        max_steps: int | None = None,
+        render_mode: str | None = None,
+        **kwargs,
+    ):
+        self.agent_start_pos = agent_start_pos
+        self.agent_start_dir = agent_start_dir
+
+        mission_space = MissionSpace(mission_func=self._gen_mission)
+
+        if max_steps is None:
+            max_steps = 4 * size**2
+
+        super().__init__(
+            mission_space=mission_space,
+            grid_size=size,
+            # Set this to True for maximum speed
+            see_through_walls=True,
+            max_steps=max_steps,
+            # render_mode="human",
+            **kwargs,
+        )
+
+    @staticmethod
+    def _gen_mission():
+        return "Navigate to one of the goals using the teleporter"
+
+    def _gen_grid(self, width, height):
+        # Create an empty grid
+        self.grid = Grid(width, height)
+
+        # Generate the surrounding walls
+        self.grid.wall_rect(0, 0, width, height)
+
+        # Place a wall in the middle
+        self.grid.vert_wall(width // 2, 0, length=3)
+        self.grid.horz_wall(0, height // 2)
+
+        # Place teleporters
+        source_teleporter = Teleporter(active=True)
+        source_teleporter.end_locations = [(2, 2), (4, 2)]
+        source_teleporter.end_probabilities = [0.5, 0.5]
+        destination_teleporter_l = Teleporter(active=False)
+        destination_teleporter_r = Teleporter(active=False)
+        self.put_obj(source_teleporter, 3, 4)
+        self.put_obj(destination_teleporter_l, 2, 2)
+        self.put_obj(destination_teleporter_r, 4, 2)
+
+        # Place a goal square in the top-left corner
+        # and the top-right corner
+        self.put_obj(Goal(), 1, 1)
+        self.put_obj(Goal(), 5, 1)
+
+        # Place the agent
+        if self.agent_start_pos is not None:
+            self.agent_pos = self.agent_start_pos
+            self.agent_dir = self.agent_start_dir
+        else:
+            self.place_agent()
+
+        self.mission = "Navigate to one of the goals using the teleporter"
+
+
+class TeleportComplex(TeleportBaseEnv):
+    def __init__(
+        self,
+        size=10,
+        agent_start_pos=(1, 8),
+        agent_start_dir=0,
+        max_steps: int | None = None,
+        render_mode: str | None = None,
+        **kwargs,
+    ):
+        self.agent_start_pos = agent_start_pos
+        self.agent_start_dir = agent_start_dir
+
+        mission_space = MissionSpace(mission_func=self._gen_mission)
+
+        if max_steps is None:
+            max_steps = 4 * size**2
+
+        super().__init__(
+            mission_space=mission_space,
+            grid_size=size,
+            # Set this to True for maximum speed
+            see_through_walls=True,
+            max_steps=max_steps,
+            # render_mode="human",
+            **kwargs,
+        )
+
+    @staticmethod
+    def _gen_mission():
+        return "Navigate to the goal using the teleporters"
+
+    def _gen_grid(self, width, height):
+        # Create an empty grid
+        self.grid = Grid(width, height)
+
+        # Generate the surrounding walls
+        self.grid.wall_rect(0, 0, width, height)
+
+        wall_positions = [
+            (3, 8),
+            (3, 7),
+            (3, 6),
+            (3, 5),
+            (3, 4),
+            (3, 3),
+            (3, 2),
+            (7, 8),
+            (7, 7),
+            (7, 6),
+            (7, 5),
+            (7, 4),
+            (7, 3),
+            (7, 2),
+            (4, 5),
+            (5, 5),
+            (6, 5),
+            (1, 6),
+            (2, 6),
+            (1, 3),
+            (2, 3),
+            (4, 2),
+            (5, 2),
+        ]
+
+        for pos in wall_positions:
+            self.put_obj(Wall(), *pos)
+
+        # Place teleporters
+
+        blue_teleporter = Teleporter(active=True)
+        blue_teleporter.end_locations = [(1, 5), (5, 3), (4, 8)]
+        blue_teleporter.end_probabilities = [0.33, 0.33, 0.34]
+
+        green_teleporter = Teleporter(active=True, active_colour="green")
+        green_teleporter.end_locations = [(2, 2), (4, 8)]
+        green_teleporter.end_probabilities = [0.5, 0.5]
+
+        purple_teleporter_l = Teleporter(active=True, active_colour="purple")
+        purple_teleporter_l.end_locations = [(2, 8), (5, 3)]
+        purple_teleporter_l.end_probabilities = [0.5, 0.5]
+
+        purple_teleporter_r = Teleporter(active=True, active_colour="purple")
+        purple_teleporter_r.end_locations = [(5, 3), (8, 8)]
+        purple_teleporter_r.end_probabilities = [0.5, 0.5]
+
+        source_teleporter = Teleporter(active=True)
+        source_teleporter.end_locations = [(2, 2), (4, 2)]
+        source_teleporter.end_probabilities = [0.5, 0.5]
+
+        destination_teleporter_locations = [
+            (1, 5),
+            (2, 2),
+            (4, 8),
+            (5, 3),
+            (8, 8),
+            (2, 8),
+        ]
+
+        for pos in destination_teleporter_locations:
+            self.put_obj(Teleporter(active=False), *pos)
+
+        self.put_obj(blue_teleporter, 2, 7)
+        self.put_obj(green_teleporter, 2, 4)
+        self.put_obj(purple_teleporter_l, 4, 6)
+        self.put_obj(purple_teleporter_r, 6, 7)
+
+        self.put_obj(Goal(), 8, 1)
+
+        # Place the agent
+        if self.agent_start_pos is not None:
+            self.agent_pos = self.agent_start_pos
+            self.agent_dir = self.agent_start_dir
+        else:
+            self.place_agent()
+
+        self.mission = "Navigate to one of the goals using the teleporter"
+
+
+class FourSquares(MiniGridEnv):
+    def __init__(
+        self,
+        size: int = 8,
+        agent_start_pos: tuple[int, int] = (4, 4),
+        agent_start_dir: int = 0,
+        max_steps: int = 1000,
+        **kwargs,
+    ):
+        self.agent_start_pos = agent_start_pos
+        self.agent_start_dir = agent_start_dir
+        self.step_count = 0
+
+        mission_space = MissionSpace(mission_func=self._gen_mission)
+
+        super().__init__(
+            grid_size=size,
+            max_steps=max_steps,
+            mission_space=mission_space,
+            see_through_walls=True,
+            # render_mode="human",
+            **kwargs,
+        )
+
+    @staticmethod
+    def _gen_mission():
+        return "navigate to one of the coloured squares"
+
+    def _gen_grid(self, width: int, height: int):
+        self.grid = Grid(width, height)
+        self.grid.wall_rect(0, 0, width, height)
+
+        if self.agent_start_pos is not None:
+            self.agent_pos = self.agent_start_pos
+            self.agent_dir = self.agent_start_dir
+        else:
+            self.place_agent()
+
+        self.put_obj(Floor(COLOR_NAMES[0]), 1, 1)
+        self.put_obj(Floor(COLOR_NAMES[1]), width - 2, 1)
+        self.put_obj(Floor(COLOR_NAMES[3]), 1, height - 2)
+        self.put_obj(Floor(COLOR_NAMES[2]), width - 2, height - 2)
+
+        goal_position = np.random.choice(4, 1, replace=False)
+        if goal_position == 0:
+            self.put_obj(Goal(COLOR_NAMES[0]), 1, 1)
+            self.put_obj(Floor(COLOR_NAMES[0]), 1, 2)
+            self.put_obj(Floor(COLOR_NAMES[0]), 2, 1)
+            self.put_obj(Floor(COLOR_NAMES[0]), 2, 2)
+            mission_str = "navigate to the blue square"
+        elif goal_position == 1:
+            self.put_obj(Goal(COLOR_NAMES[1]), width - 2, 1)
+            self.put_obj(Floor(COLOR_NAMES[1]), width - 2, 2)
+            self.put_obj(Floor(COLOR_NAMES[1]), width - 3, 1)
+            self.put_obj(Floor(COLOR_NAMES[1]), width - 3, 2)
+            mission_str = "navigate to the green square"
+        elif goal_position == 2:
+            self.put_obj(Goal(COLOR_NAMES[2]), width - 2, height - 2)
+            self.put_obj(Floor(COLOR_NAMES[2]), width - 2, height - 3)
+            self.put_obj(Floor(COLOR_NAMES[2]), width - 3, height - 2)
+            self.put_obj(Floor(COLOR_NAMES[2]), width - 3, height - 3)
+            mission_str = "navigate to the grey square"
+        else:
+            self.put_obj(Goal(COLOR_NAMES[3]), 1, height - 2)
+            self.put_obj(Floor(COLOR_NAMES[3]), 1, height - 3)
+            self.put_obj(Floor(COLOR_NAMES[3]), 2, height - 2)
+            self.put_obj(Floor(COLOR_NAMES[3]), 2, height - 3)
+            mission_str = "navigate to the purple square"
+
+        self.mission = mission_str
+
+
+class MiniGrid(gym.Env):
+
+    def __init__(
+        self,
+        task_name: str,
+        img_size: Tuple[int, int] = (64, 64),
+        actions: str = "all",
+        max_length: int = 1024,
+        seed: int = 42,
+        full_obs: bool = True,
+        human_render: bool = False,
+    ):
+        assert img_size[0] == img_size[1]
+        assert actions in ("all", "needed"), actions
+
+        self._actions = actions
+        # Used when actions are needed (i.e., removing pointless actions)
+        self._action_mapping: dict[int, int] = {}
+        self._max_length = max_length
+        self._random = np.random.RandomState(seed)
+        self._full_obs = full_obs
+        self._done = True
+        self._step = 0
+        self._img_size = img_size
+        self.reward_range = [0, np.inf]
+        self._human_render = human_render
+        self._env = self._create_env(task_name, seed)
+
+    def _create_env(self, task_name: str, seed: int) -> gym.Env:
+        print(f"Creating MiniGrid environment for task: {task_name}")
+        if task_name == "four_squares":
+            env = FourSquares()
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        elif task_name.startswith("custom"):
+            task_name = task_name.replace("custom", "")
+            env = CustomEnv(
+                os.path.join("envs", "customize_minigrid", "maps", f"{task_name}.txt")
+            )
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        elif task_name == "empty8x8":
+            import minigrid
+
+            env = gym.make("MiniGrid-Empty-8x8")
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        elif task_name == "fourrooms":
+            import minigrid
+
+            env = gym.make("MiniGrid-FourRooms")
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        elif task_name == "teleport5x5":
+            env = Teleport5by5()
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            env.action_space = gym.spaces.Discrete(3)
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        elif task_name == "teleport_complex":
+            env = TeleportComplex()
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+            env.action_space = gym.spaces.Discrete(3)
+            if self._actions == "needed":
+                # Forward, Turn left, Turn right
+                env.action_space = gym.spaces.Discrete(3)
+        else:
+            env = gym.make(task_name)
+            if self._full_obs:
+                env = MiniGridFullObsWrapper(env)
+            else:
+                raise NotImplementedError("Partial observation not implemented yet.")
+
+        env.action_space.seed(seed)
+        env.reset(seed=seed)
+        return env
+
+    @property
+    def observation_space(self):
+        img_shape = self._img_size + (3,)
+        # Assuming full obs for now.
+        return gym.spaces.Dict(
+            {
+                "image": gym.spaces.Box(0, 255, img_shape, np.uint8),
+                "occupancy_grid": gym.spaces.Box(
+                    low=0,
+                    high=255,
+                    shape=(self._env.unwrapped.width, self._env.unwrapped.height, 3),
+                    dtype="uint8",
+                ),
+                "flattened_occupancy_grid": gym.spaces.Box(
+                    low=0,
+                    high=255,
+                    shape=(self._env.unwrapped.width * self._env.unwrapped.height * 3,),
+                    dtype="uint8",
+                ),
+            }
+        )
+
+    @property
+    def mission(self):
+        return self._env.mission
+
+    @property
+    def action_space(self):
+        space = self._env.action_space
+        space.discrete = True
+        return space
+
+    def step(self, action):
+        if len(action.shape) >= 1:
+            action = np.argmax(action)
+
+        obs, reward, over, truncated, info = self._env.step(action)
+        self._step += 1
+        self._done = (
+            over or (self._max_length and self._step >= self._max_length) or truncated
+        )
+
+        return self._obs(
+            obs["rgb_image"],
+            reward,
+            obs["encoded_image"],
+            is_last=self._done,
+            is_terminal=over or truncated,
+        )
+
+    def reset(self, seed=None, **kwargs):
+        obs, info = self._env.reset()
+        self._done = False
+        self._step = 0
+        obs, _, _, info = self._obs(
+            obs["rgb_image"],
+            0.0,
+            obs["encoded_image"],
+            is_first=True,
+        )
+        return obs, info
+
+    def _obs(
+        self,
+        img: np.ndarray,
+        reward: float,
+        occupancy_grid: np.ndarray,
+        is_first: bool = False,
+        is_last: bool = False,
+        is_terminal: bool = False,
+    ) -> Tuple[dict, float, bool, dict]:
+        image = img
+        if image.shape[:2] != self._img_size:
+            image = cv2.resize(image, self._img_size, interpolation=cv2.INTER_AREA)
+        flattened_occupancy_grid = (occupancy_grid.flatten() / 11).astype(np.float32)
+        return (
+            {
+                "image": image,
+                "is_terminal": is_terminal,
+                "is_first": is_first,
+                "flattened_occupancy_grid": flattened_occupancy_grid,
+            },
+            reward,
+            is_last,
+            {
+                "occupancy_grid": occupancy_grid,
+            },
+        )
+
+    def close(self):
+        return self._env.close()
+
+
+if __name__ == "__main__":
+    from minigrid.manual_control import ManualControl
+
+    env = MiniGrid(task_name="teleport_complex", full_obs=True, human_render=True)._env
+
+    # enable manual control for testing
+    manual_control = ManualControl(env, seed=42)
+    manual_control.start()
